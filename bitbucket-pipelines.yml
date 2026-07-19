@@ -1,0 +1,58 @@
+pipeline {
+    agent any
+
+    environment {
+        IMAGE_NAME = "cloud-deploy-toolkit-app"
+        DEPLOY_HOST = credentials('deploy-host')   // Jenkins credential: plain text
+        SSH_KEY     = credentials('deploy-ssh-key') // Jenkins credential: SSH key file
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build image') {
+            steps {
+                sh 'docker build -t $IMAGE_NAME:$BUILD_NUMBER -f docker/Dockerfile .'
+            }
+        }
+
+        stage('Smoke test container') {
+            steps {
+                sh '''
+                    docker run -d --name smoke_$BUILD_NUMBER -p 5001:5000 $IMAGE_NAME:$BUILD_NUMBER
+                    sleep 3
+                    curl -f http://localhost:5001/health
+                    docker rm -f smoke_$BUILD_NUMBER
+                '''
+            }
+        }
+
+        stage('Deploy') {
+            when { branch 'main' }
+            steps {
+                sh '''
+                    docker save $IMAGE_NAME:$BUILD_NUMBER | gzip > app.tar.gz
+                    scp -i $SSH_KEY -o StrictHostKeyChecking=no app.tar.gz ubuntu@$DEPLOY_HOST:/tmp/
+                    ssh -i $SSH_KEY -o StrictHostKeyChecking=no ubuntu@$DEPLOY_HOST '
+                        gunzip -c /tmp/app.tar.gz | sudo docker load
+                        sudo docker rm -f $IMAGE_NAME || true
+                        sudo docker run -d --name $IMAGE_NAME --restart unless-stopped -p 80:5000 $IMAGE_NAME:$BUILD_NUMBER
+                    '
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            sh 'docker image prune -f'
+        }
+        failure {
+            echo "Build ${BUILD_NUMBER} failed - check the smoke test stage first, that's where this usually breaks."
+        }
+    }
+}
